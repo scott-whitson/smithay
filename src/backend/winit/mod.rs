@@ -70,11 +70,32 @@ where
     R: From<GlesRenderer> + Bind<EGLSurface>,
     crate::backend::SwapBuffersError: From<R::Error>,
 {
-    init_from_attributes(
+    init_with_any_thread(false)
+}
+
+/// Create a new [`WinitGraphicsBackend`] and [`WinitEventLoop`] from a thread
+/// that is not the main one.
+///
+/// winit refuses to build an event loop off the main thread by default, because
+/// most platforms cannot run one there. On Linux both the Wayland and X11
+/// backends can, and winit exposes `with_any_thread` for callers that need it.
+/// A compositor embedded in a larger process is exactly such a caller: its
+/// event loop is one source among several, and it cannot take over the host's
+/// main thread to run.
+///
+/// Passing `false` is identical to [`init`]. Passing `true` on a platform where
+/// winit cannot honour it panics, as it would from `EventLoopBuilder` directly.
+pub fn init_with_any_thread<R>(any_thread: bool) -> Result<(WinitGraphicsBackend<R>, WinitEventLoop), Error>
+where
+    R: From<GlesRenderer> + Bind<EGLSurface>,
+    crate::backend::SwapBuffersError: From<R::Error>,
+{
+    init_from_attributes_with_any_thread(
         WindowAttributes::default()
             .with_surface_size(LogicalSize::new(1280.0, 800.0))
             .with_title("Smithay")
             .with_visible(true),
+        any_thread,
     )
 }
 
@@ -88,7 +109,20 @@ where
     R: From<GlesRenderer> + Bind<EGLSurface>,
     crate::backend::SwapBuffersError: From<R::Error>,
 {
-    init_from_attributes_with_gl_attr(
+    init_from_attributes_with_any_thread(attributes, false)
+}
+
+/// As [`init_from_attributes`], but may be called from a thread other than the
+/// main one. See [`init_with_any_thread`].
+pub fn init_from_attributes_with_any_thread<R>(
+    attributes: WindowAttributes,
+    any_thread: bool,
+) -> Result<(WinitGraphicsBackend<R>, WinitEventLoop), Error>
+where
+    R: From<GlesRenderer> + Bind<EGLSurface>,
+    crate::backend::SwapBuffersError: From<R::Error>,
+{
+    init_from_attributes_with_gl_attr_and_any_thread(
         attributes,
         GlAttributes {
             version: (3, 0),
@@ -96,6 +130,7 @@ where
             debug: cfg!(debug_assertions),
             vsync: false,
         },
+        any_thread,
     )
 }
 
@@ -111,11 +146,43 @@ where
     R: From<GlesRenderer> + Bind<EGLSurface>,
     crate::backend::SwapBuffersError: From<R::Error>,
 {
+    init_from_attributes_with_gl_attr_and_any_thread(attributes, gl_attributes, false)
+}
+
+/// The real body: everything above delegates here.
+///
+/// `any_thread` is threaded down to `EventLoopBuilder::with_any_thread`. See
+/// [`init_with_any_thread`] for why a caller would want that.
+pub fn init_from_attributes_with_gl_attr_and_any_thread<R>(
+    attributes: WindowAttributes,
+    gl_attributes: GlAttributes,
+    any_thread: bool,
+) -> Result<(WinitGraphicsBackend<R>, WinitEventLoop), Error>
+where
+    R: From<GlesRenderer> + Bind<EGLSurface>,
+    crate::backend::SwapBuffersError: From<R::Error>,
+{
     let span = info_span!("backend_winit", window = tracing::field::Empty);
     let _guard = span.enter();
     info!("Initializing a winit backend");
 
-    let mut event_loop = EventLoop::builder().build().map_err(Error::EventLoopCreation)?;
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    let mut event_loop = {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::builder();
+        builder.with_any_thread(any_thread);
+        builder.build().map_err(Error::EventLoopCreation)?
+    };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    let mut event_loop = {
+        let _ = any_thread;
+        EventLoop::builder().build().map_err(Error::EventLoopCreation)?
+    };
 
     let mut window_event_loop_inner = WinitEventLoopInner {
         window_attributes: attributes,
